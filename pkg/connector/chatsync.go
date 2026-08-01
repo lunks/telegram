@@ -166,6 +166,23 @@ func (tc *TelegramClient) syncChats(ctx context.Context, takeoutID int64, onLogi
 		if err != nil {
 			return fmt.Errorf("failed to get input peer for pagination: %w", err)
 		}
+		// messages.getDialogs paginates on offset_date + offset_id + offset_peer
+		// together. Setting only offset_peer leaves offset_date at 0, which makes
+		// Telegram return the top of the dialog list again, so the sync silently
+		// stops after the first page. See https://core.telegram.org/api/offsets
+		if peer, topMessageID, ok := dialogPaginationOffset(dialogList[len(dialogList)-1]); ok {
+			req.OffsetID = topMessageID
+			topMessageKey := ids.MakeMessageID(peer, topMessageID)
+			for _, msg := range dialogs.GetMessages() {
+				if ids.GetMessageIDFromMessage(msg) != topMessageKey {
+					continue
+				}
+				if notEmpty, ok := msg.AsNotEmpty(); ok {
+					req.OffsetDate = notEmpty.GetDate()
+				}
+				break
+			}
+		}
 	}
 	if isFullSync {
 		tc.metadata.DialogSyncComplete = true
@@ -189,6 +206,20 @@ func (tc *TelegramClient) dialogToPortalKey(dialog tg.DialogClass) networkid.Por
 		return tc.makePortalKeyFromID(ids.PeerTypeChannel, v.CommunityID, 0)
 	default:
 		panic(fmt.Errorf("unknown dialog type %T", dialog))
+	}
+}
+
+// dialogPaginationOffset returns the peer and top message ID of a dialog, used
+// to build the offsets required to paginate messages.getDialogs. Communities
+// carry no top message, so they cannot provide an offset.
+func dialogPaginationOffset(dialog tg.DialogClass) (peer tg.PeerClass, topMessageID int, ok bool) {
+	switch v := dialog.(type) {
+	case *tg.Dialog:
+		return v.Peer, v.TopMessage, true
+	case *tg.DialogFolder:
+		return v.Peer, v.TopMessage, true
+	default:
+		return nil, 0, false
 	}
 }
 
