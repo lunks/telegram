@@ -92,6 +92,7 @@ type TelegramClient struct {
 	userLogin         *bridgev2.UserLogin
 	metadata          *UserLoginMetadata
 	client            *telegram.Client
+	zaplog            *zap.Logger
 	updatesManager    *updates.Manager
 	dispatcher        tg.UpdateDispatcher
 	clientCtx         context.Context
@@ -234,36 +235,10 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 	client.dispatcher = tg.NewUpdateDispatcher()
 	client.dispatcher.OnFallback(client.onUpdateWrapper)
 
-	client.updatesManager = updates.New(updates.Config{
-		OnNotChannelMember: client.onNotChannelMember,
-		OnDiffTooLong:      client.onDifferenceTooLong,
-		OnDifferenceStuck:  client.onDifferenceStuck,
-		OnEntities:         client.onEntitiesWrapper,
-		OnChannelTooLong:   client.onChannelTooLong,
-		Handler:            client.dispatcher,
-		Logger:             zaplog.Named("gaps"),
-		Storage:            client.ScopedStore,
-		AccessHasher:       client.ScopedStore,
-	})
-	resolver, err := GetProxyResolver(tc.Config.ProxyConfig)
-	if err != nil {
+	client.zaplog = zaplog
+	if err = client.initGotdClient(); err != nil {
 		return nil, err
 	}
-	client.client = telegram.NewClient(tc.Config.APIID, tc.Config.APIHash, telegram.Options{
-		CustomSessionStorage: &login.Metadata.(*UserLoginMetadata).Session,
-		Logger:               zaplog,
-		UpdateHandler:        client.updatesManager,
-		Resolver:             resolver,
-		OnDead:               client.onDead,
-		OnSession:            client.onSession,
-		OnConnected:          client.onConnected,
-		OnTransfer:           client.onTransfer,
-		PingCallback:         client.onPing,
-		OnAuthError:          client.onAuthError,
-		PingTimeout:          time.Duration(tc.Config.Ping.TimeoutSeconds) * time.Second,
-		PingInterval:         time.Duration(tc.Config.Ping.IntervalSeconds) * time.Second,
-		Device:               tc.deviceConfig(),
-	})
 
 	client.telegramFmtParams = &telegramfmt.FormatParams{
 		Bridge:              tc.Bridge,
@@ -441,6 +416,43 @@ func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
 	} else if err != nil {
 		log.Err(err).Msg("Failed to sync forum topics")
 	}
+	return nil
+}
+
+// initGotdClient creates the gotd client and update manager. Both are single-use:
+// Client.Run refuses to start again once its context is closed, and Manager.Run
+// refuses to start again while it still has state, so reconnecting needs new ones.
+func (tc *TelegramClient) initGotdClient() error {
+	resolver, err := GetProxyResolver(tc.main.Config.ProxyConfig)
+	if err != nil {
+		return err
+	}
+	tc.updatesManager = updates.New(updates.Config{
+		OnNotChannelMember: tc.onNotChannelMember,
+		OnDiffTooLong:      tc.onDifferenceTooLong,
+		OnDifferenceStuck:  tc.onDifferenceStuck,
+		OnEntities:         tc.onEntitiesWrapper,
+		OnChannelTooLong:   tc.onChannelTooLong,
+		Handler:            tc.dispatcher,
+		Logger:             tc.zaplog.Named("gaps"),
+		Storage:            tc.ScopedStore,
+		AccessHasher:       tc.ScopedStore,
+	})
+	tc.client = telegram.NewClient(tc.main.Config.APIID, tc.main.Config.APIHash, telegram.Options{
+		CustomSessionStorage: &tc.metadata.Session,
+		Logger:               tc.zaplog,
+		UpdateHandler:        tc.updatesManager,
+		Resolver:             resolver,
+		OnDead:               tc.onDead,
+		OnSession:            tc.onSession,
+		OnConnected:          tc.onConnected,
+		OnTransfer:           tc.onTransfer,
+		PingCallback:         tc.onPing,
+		OnAuthError:          tc.onAuthError,
+		PingTimeout:          time.Duration(tc.main.Config.Ping.TimeoutSeconds) * time.Second,
+		PingInterval:         time.Duration(tc.main.Config.Ping.IntervalSeconds) * time.Second,
+		Device:               tc.main.deviceConfig(),
+	})
 	return nil
 }
 
@@ -639,9 +651,56 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 	go tc.runInBackground(ctx)
 }
 
+const (
+	reconnectMinBackoff = 5 * time.Second
+	reconnectMaxBackoff = 5 * time.Minute
+	// A run that stayed up at least this long resets the backoff.
+	reconnectStableAfter = 10 * time.Minute
+)
+
 func (tc *TelegramClient) runInBackground(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
-	err := tc.client.Run(ctx, func(ctx context.Context) error {
+	backoff := reconnectMinBackoff
+	for {
+		startedAt := time.Now()
+		err := tc.runClient(ctx)
+		tc.clientDone.Set()
+		tc.clientInitialized.Set()
+		if err != nil {
+			log.Err(err).AnErr("ctx_err", ctx.Err()).Msg("Client exited with error")
+			tc.sendBadCredentialsOrUnknownError(err)
+		} else if ctx.Err() == nil {
+			log.Warn().Msg("Client exited unexpectedly")
+			err = fmt.Errorf("unexpectedly disconnected from Telegram")
+			tc.sendBadCredentialsOrUnknownError(err)
+		} else {
+			log.Debug().AnErr("ctx_err", ctx.Err()).Msg("Client exited without error")
+			return
+		}
+		// Explicit Disconnect and auth errors are final, anything else is retried.
+		if ctx.Err() != nil || auth.IsUnauthorized(err) || errors.Is(err, ErrNoAuthKey) {
+			return
+		}
+		if time.Since(startedAt) >= reconnectStableAfter {
+			backoff = reconnectMinBackoff
+		}
+		log.Info().Stringer("backoff", backoff).Msg("Reconnecting client after backoff")
+		select {
+		case <-ctx.Done():
+			log.Debug().AnErr("ctx_err", ctx.Err()).Msg("Reconnect cancelled")
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, reconnectMaxBackoff)
+		if !tc.prepareReconnect(ctx) {
+			return
+		}
+	}
+}
+
+func (tc *TelegramClient) runClient(ctx context.Context) error {
+	log := zerolog.Ctx(ctx)
+	return tc.client.Run(ctx, func(ctx context.Context) error {
 		tc.notifyDefaultsLock.Lock()
 		clear(tc.notifyDefaults)
 		tc.notifyDefaultsRetryAt = time.Time{}
@@ -675,17 +734,31 @@ func (tc *TelegramClient) runInBackground(ctx context.Context) {
 		}
 		return err
 	})
-	tc.clientDone.Set()
-	tc.clientInitialized.Set()
-	if err != nil {
-		log.Err(err).AnErr("ctx_err", ctx.Err()).Msg("Client exited with error")
+}
+
+// prepareReconnect swaps in a fresh gotd client for another run. It holds tc.mu,
+// which Disconnect also holds while cancelling, so a run is never started after
+// Disconnect has stopped waiting for clientDone.
+func (tc *TelegramClient) prepareReconnect(ctx context.Context) bool {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	log := zerolog.Ctx(ctx)
+	if ctx.Err() != nil || tc.clientCtx != ctx {
+		log.Debug().AnErr("ctx_err", ctx.Err()).Msg("Not reconnecting, client was disconnected or replaced")
+		return false
+	} else if !tc.metadata.Session.HasAuthKey() {
+		log.Warn().Msg("Not reconnecting, user no longer has an auth key")
+		return false
+	} else if err := tc.initGotdClient(); err != nil {
+		log.Err(err).Msg("Failed to recreate client for reconnect")
 		tc.sendBadCredentialsOrUnknownError(err)
-	} else if ctx.Err() == nil {
-		log.Warn().Msg("Client exited unexpectedly")
-		tc.sendBadCredentialsOrUnknownError(fmt.Errorf("unexpectedly disconnected from Telegram"))
-	} else {
-		log.Debug().AnErr("ctx_err", ctx.Err()).Msg("Client exited without error")
+		return false
 	}
+	tc.clientDone.Clear()
+	tc.clientInitialized.Clear()
+	tc.userLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
+	log.Info().Msg("Reconnecting client")
+	return true
 }
 
 func (tc *TelegramClient) Disconnect() {
