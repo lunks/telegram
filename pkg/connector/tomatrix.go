@@ -212,14 +212,21 @@ func (tc *TelegramClient) convertToMatrix(
 
 	cm = &bridgev2.ConvertedMessage{}
 	hasher := sha256.New()
+	var contentURI id.ContentURIString
 	if rm, ok := msg.GetRichMessage(); ok {
-		content := tc.parseRichText(ctx, &rm)
+		content, richMedia := tc.parseRichText(ctx, &rm)
 		// TODO might be better to hash the raw data instead of the converted one
 		hasher.Write([]byte(content.FormattedBody))
-		cm.Parts = []*bridgev2.ConvertedMessagePart{{
-			Type:    event.EventMessage,
-			Content: content,
-		}}
+		for _, item := range richMedia {
+			hasher.Write(binary.BigEndian.AppendUint64(nil, uint64(cmp.Or(item.PhotoID, item.DocumentID))))
+		}
+		cm.Parts = tc.richMessageToParts(ctx, portal, intent, msg, &rm, content, richMedia)
+		if len(cm.Parts) > 0 {
+			contentURI = cm.Parts[0].Content.URL
+			if contentURI == "" && cm.Parts[0].Content.File != nil {
+				contentURI = cm.Parts[0].Content.File.URL
+			}
+		}
 	} else if len(msg.Message) > 0 || (msg.Media != nil && msg.Media.TypeID() == tg.MessageMediaWebPageTypeID) {
 		hasher.Write([]byte(msg.Message))
 
@@ -242,7 +249,6 @@ func (tc *TelegramClient) convertToMatrix(
 		}}
 	}
 
-	var contentURI id.ContentURIString
 	mediaPart, disappearingSetting, mediaHashID := tc.mediaToMatrix(ctx, portal, intent, msg)
 	if mediaPart != nil {
 		hasher.Write(mediaHashID)
@@ -777,7 +783,7 @@ func (tc *TelegramClient) parseBodyAndHTML(ctx context.Context, message string, 
 	return telegramfmt.Parse(ctx, message, entities, tc.telegramFmtParams.WithCustomEmojis(customEmojis))
 }
 
-func (tc *TelegramClient) parseRichText(ctx context.Context, message *tg.RichMessage) *event.MessageEventContent {
+func (tc *TelegramClient) parseRichText(ctx context.Context, message *tg.RichMessage) (*event.MessageEventContent, []telegramfmt.RichTextMedia) {
 	customEmojiIDs := telegramfmt.FindRichTextCustomEmojis(message.Blocks)
 	customEmojis, err := tc.transferEmojisToMatrix(ctx, customEmojiIDs)
 	if err != nil {
@@ -1132,10 +1138,11 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 				peerType, peerID, _, err := ids.ParsePortalID(portal.ID)
 				if err != nil {
 					log.Err(err).Msg("Failed to parse portal ID to refetch media")
-				} else if msgMedia, err = tc.refetchMedia(ctx, peerType, peerID, msgID); err != nil {
+				} else if refetched, err := tc.refetchMedia(ctx, peerType, peerID, msgID, telegramMediaID); err != nil {
 					log.Err(err).Msg("Failed to refetch media after file reference expired error")
 				} else {
-					return tc.convertMediaRequiringUpload(ctx, portal, intent, msg, msgMedia, false)
+					copyRichMediaSpoiler(msgMedia, refetched)
+					return tc.convertMediaRequiringUpload(ctx, portal, intent, msg, refetched, false)
 				}
 			} else {
 				log.Err(err).Msg("Failed to transfer media")

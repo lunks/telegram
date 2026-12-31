@@ -33,9 +33,25 @@ import (
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
 )
 
-func ParseRichText(ctx context.Context, msg *tg.RichMessage, params FormatParams) *event.MessageEventContent {
+// RichTextMedia is a photo or video inside a media container block (slideshow or collage).
+// Exactly one of PhotoID and DocumentID is set. The IDs refer to the Photos and Documents of the rich message.
+type RichTextMedia struct {
+	PhotoID    int64
+	DocumentID int64
+	Spoiler    bool
+	// Caption is nil if the item has no caption.
+	Caption *event.MessageEventContent
+}
+
+// ParseRichText converts the text of a rich message to Matrix HTML. Photos and videos inside media containers
+// aren't included in the text, they're returned separately in the order they appear in the message.
+func ParseRichText(ctx context.Context, msg *tg.RichMessage, params FormatParams) (*event.MessageEventContent, []RichTextMedia) {
 	r := &rtParser{FormatParams: params}
 	r.parseBlocks(ctx, msg.Blocks)
+	return r.toContent(), r.media
+}
+
+func (r *rtParser) toContent() *event.MessageEventContent {
 	content := format.HTMLToContent(r.buf.String())
 	content.Mentions = &r.mentions
 	content.BeeperLinkPreviews = []*event.BeeperLinkPreview{}
@@ -46,6 +62,7 @@ type rtParser struct {
 	FormatParams
 	buf      strings.Builder
 	mentions event.Mentions
+	media    []RichTextMedia
 }
 
 func (r *rtParser) printf(format string, args ...any) {
@@ -301,6 +318,10 @@ func (r *rtParser) parseBlock(ctx context.Context, block tg.PageBlockClass) {
 		r.writeWrappedItem(ctx, "h6", v.Text)
 	case *tg.PageBlockMath:
 		r.printf(`<div data-mx-maths="%[1]s"><code>%[1]s</code></div>`, html.EscapeString(v.Source))
+	case *tg.PageBlockCollage:
+		r.parseMediaContainer(ctx, v.Items, v.Caption)
+	case *tg.PageBlockSlideshow:
+		r.parseMediaContainer(ctx, v.Items, v.Caption)
 	//case *tg.PageBlockPhoto:
 	//case *tg.PageBlockVideo:
 	//case *tg.PageBlockAudio:
@@ -308,11 +329,69 @@ func (r *rtParser) parseBlock(ctx context.Context, block tg.PageBlockClass) {
 	//case *tg.PageBlockRelatedArticles:
 	//case *tg.PageBlockEmbed:
 	//case *tg.PageBlockEmbedPost:
-	//case *tg.PageBlockCollage:
-	//case *tg.PageBlockSlideshow:
 	//case *tg.PageBlockMap:
 	default:
 		r.printf("<p>Unsupported block type: <code>%T</code></p>", v)
+	}
+}
+
+func (r *rtParser) parseMediaContainer(ctx context.Context, items []tg.PageBlockClass, caption tg.PageCaption) {
+	for _, item := range items {
+		switch v := item.(type) {
+		case *tg.PageBlockPhoto:
+			r.media = append(r.media, RichTextMedia{
+				PhotoID: v.PhotoID,
+				Spoiler: v.Spoiler,
+				Caption: r.parseMediaCaption(ctx, v.Caption),
+			})
+		case *tg.PageBlockVideo:
+			r.media = append(r.media, RichTextMedia{
+				DocumentID: v.VideoID,
+				Spoiler:    v.Spoiler,
+				Caption:    r.parseMediaCaption(ctx, v.Caption),
+			})
+		default:
+			r.parseBlock(ctx, item)
+		}
+	}
+	r.writeCaption(ctx, caption)
+}
+
+func (r *rtParser) parseMediaCaption(ctx context.Context, caption tg.PageCaption) *event.MessageEventContent {
+	captionParser := &rtParser{FormatParams: r.FormatParams}
+	captionParser.writeCaption(ctx, caption)
+	if captionParser.buf.Len() == 0 {
+		return nil
+	}
+	return captionParser.toContent()
+}
+
+func (r *rtParser) writeCaption(ctx context.Context, caption tg.PageCaption) {
+	if !isEmptyRichText(caption.Text) {
+		r.writeWrappedItem(ctx, "p", caption.Text)
+	}
+	if !isEmptyRichText(caption.Credit) {
+		r.buf.WriteString("<p>")
+		r.writeWrappedItem(ctx, "em", caption.Credit)
+		r.buf.WriteString("</p>")
+	}
+}
+
+func isEmptyRichText(text tg.RichTextClass) bool {
+	switch v := text.(type) {
+	case nil, *tg.TextEmpty:
+		return true
+	case *tg.TextPlain:
+		return v.Text == ""
+	case *tg.TextConcat:
+		for _, item := range v.Texts {
+			if !isEmptyRichText(item) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
 	}
 }
 
@@ -473,6 +552,14 @@ type captionable interface {
 	GetCaption() tg.RichTextClass
 }
 
+type pageCaptionable interface {
+	GetCaption() tg.PageCaption
+}
+
+type itemsable interface {
+	GetItems() []tg.PageBlockClass
+}
+
 type authorable interface {
 	GetAuthor() tg.RichTextClass
 }
@@ -495,6 +582,13 @@ func findRichTextCustomEmojisInBlocks(out *[]int64, blocks []tg.PageBlockClass) 
 		}
 		if t, ok := block.(captionable); ok {
 			findRichTextCustomEmojisInText(out, t.GetCaption())
+		}
+		if t, ok := block.(pageCaptionable); ok {
+			caption := t.GetCaption()
+			findRichTextCustomEmojisInText(out, caption.Text, caption.Credit)
+		}
+		if t, ok := block.(itemsable); ok {
+			findRichTextCustomEmojisInBlocks(out, t.GetItems())
 		}
 		if t, ok := block.(authorable); ok {
 			findRichTextCustomEmojisInText(out, t.GetAuthor())

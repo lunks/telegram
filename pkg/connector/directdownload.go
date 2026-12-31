@@ -42,7 +42,7 @@ var _ bridgev2.DirectMediableNetwork = (*TelegramConnector)(nil)
 var errMediaNotAvailable = mautrix.MNotFound.WithMessage("Media is no longer available on Telegram")
 var errDirectMediaNotLoggedIn = mautrix.MForbidden.WithMessage("User not logged in")
 
-func (tc *TelegramClient) refetchMedia(ctx context.Context, peerType ids.PeerType, peerID int64, msgID int) (tg.MessageMediaClass, error) {
+func (tc *TelegramClient) refetchMedia(ctx context.Context, peerType ids.PeerType, peerID int64, msgID int, mediaID int64) (tg.MessageMediaClass, error) {
 	var messages tg.ModifiedMessagesMessages
 	var err error
 	switch peerType {
@@ -95,6 +95,8 @@ func (tc *TelegramClient) refetchMedia(ctx context.Context, peerType ids.PeerTyp
 		return nil, fmt.Errorf("message was of the wrong type %s", messages.GetMessages()[0].TypeName())
 	} else if msg.ID != msgID {
 		return nil, fmt.Errorf("no media found with ID %d", msgID)
+	} else if rm, ok := msg.GetRichMessage(); ok && msg.Media == nil {
+		return findRichMessageMedia(&rm, mediaID)
 	} else {
 		return msg.Media, nil
 	}
@@ -167,7 +169,7 @@ func (tc *TelegramConnector) Download(ctx context.Context, mediaID networkid.Med
 	} else if info.PeerType == ids.FakePeerTypeMinUser {
 		readyTransferer = transferer.WithPeerPhoto(&tg.InputPeerUser{UserID: info.PeerID, AccessHash: info.MessageID}, info.ID)
 	} else if info.MessageID > 0 {
-		rawMsgMedia, err := client.refetchMedia(ctx, info.PeerType, info.PeerID, int(info.MessageID))
+		rawMsgMedia, err := client.refetchMedia(ctx, info.PeerType, info.PeerID, int(info.MessageID), info.ID)
 		if err != nil {
 			return nil, directMediaError(fmt.Errorf("failed to refetch media message: %w", err))
 		}
